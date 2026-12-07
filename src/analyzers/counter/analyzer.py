@@ -1,3 +1,4 @@
+
 from src.analyzers.base import (
     AnalysisResult,
     BaseAnalyzer,
@@ -8,6 +9,13 @@ from src.models.design_spec import DesignSpec
 
 
 class CounterAnalyzer(BaseAnalyzer):
+    """
+    Specialized static analyzer for binary counters.
+
+    This analyzer currently adapts the legacy counter coverage
+    implementation. Its results are static heuristic estimates,
+    not measured functional or simulation coverage.
+    """
 
     name = "counter_analyzer"
 
@@ -17,7 +25,6 @@ class CounterAnalyzer(BaseAnalyzer):
     )
 
     def supports(self, design: DesignSpec) -> bool:
-
         normalized_type = design.design_type.lower()
 
         return (
@@ -31,10 +38,6 @@ class CounterAnalyzer(BaseAnalyzer):
         rtl_code: str,
         testbench: str,
     ) -> AnalysisResult:
-
-        # Temporary adapter to the existing implementation.
-        # The legacy analyzer will be replaced progressively.
-
         from src.tools.coverage_analyzer import analyze_coverage
 
         legacy_result = analyze_coverage(
@@ -44,7 +47,7 @@ class CounterAnalyzer(BaseAnalyzer):
 
         scenarios = [
             ScenarioCoverage(
-                id=item["id"],
+                id=item["scenario_id"],
                 name=item["name"],
                 covered=item["covered"],
                 evidence=item["evidence"],
@@ -57,10 +60,16 @@ class CounterAnalyzer(BaseAnalyzer):
             design_type=legacy_result["design_type"],
             status=legacy_result["status"],
             coverage_type="static_heuristic",
-            score=legacy_result["score"],
+            score=legacy_result.get("score"),
             covered_scenarios=legacy_result["covered_scenarios"],
             total_scenarios=legacy_result["total_scenarios"],
             scenarios=scenarios,
             summary=legacy_result["summary"],
-            limitations=legacy_result.get("limitations", []),
+            limitations=legacy_result.get(
+                "limitations",
+                [
+                    "Results are based on static heuristics.",
+                    "Simulation coverage is not measured.",
+                ],
+            ),
         )

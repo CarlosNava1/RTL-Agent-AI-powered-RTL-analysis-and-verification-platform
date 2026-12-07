@@ -22,6 +22,7 @@ class RTLAgentState(TypedDict):
 
     # Structural analysis
     structural_analysis: NotRequired[dict]
+    generic_analysis: NotRequired[dict]
     structural_analysis_status: NotRequired[str]
     structural_analysis_summary: NotRequired[dict]
 

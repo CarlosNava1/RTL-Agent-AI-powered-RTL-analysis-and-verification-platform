@@ -67,21 +67,33 @@ def build_rtl_context(state: dict[str, Any]) -> str:
 
 
 def build_structural_context(state: dict[str, Any]) -> str:
-    """Serialize structural analysis without inventing missing evidence."""
+    """
+    Serialize structural and generic analysis without inventing
+    missing evidence.
+    """
 
     result = state.get("structural_analysis") or {}
 
     if not result:
         return "Structural analysis is not available."
 
+    generic_analysis = (
+        state.get("generic_analysis")
+        or result.get("generic_analysis")
+        or {}
+    )
+
+    context = {
+        "status": result.get("status", "unknown"),
+        "summary": result.get("summary", {}),
+        "llm_context": result.get("llm_context", {}),
+        "issues": result.get("issues", []),
+        "metadata": result.get("metadata", {}),
+        "generic_analysis": generic_analysis,
+    }
+
     return json.dumps(
-        {
-            "status": result.get("status", "unknown"),
-            "summary": result.get("summary", {}),
-            "llm_context": result.get("llm_context", {}),
-            "issues": result.get("issues", []),
-            "metadata": result.get("metadata", {}),
-        },
+        context,
         indent=2,
         ensure_ascii=False,
         default=str,

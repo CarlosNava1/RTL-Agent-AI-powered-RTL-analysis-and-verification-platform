@@ -3,14 +3,11 @@ import json
 import re
 from typing import Any
 
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 
-from src.graph.state import RTLAgentState
 from src.agents.llm import get_llm
-from src.agents.rtl_context import (
-    build_rtl_context,
-    build_structural_context,
-)
+from src.agents.rtl_context import build_rtl_context, build_structural_context
+from src.graph.state import RTLAgentState
 
 
 REQUIRED_SCENARIO_FIELDS = {
@@ -24,308 +21,475 @@ REQUIRED_SCENARIO_FIELDS = {
 }
 
 VALID_PRIORITIES = {"high", "medium", "low"}
+VALID_APPLICABILITY = {"applicable", "not_applicable", "uncertain"}
+VALID_EVIDENCE_TYPES = {
+    "port",
+    "signal",
+    "process",
+    "instance",
+    "parameter",
+    "design_evidence",
+}
 
 
-def clean_json_response(response: str) -> str:
+def clean_json_response(content: str) -> str:
     """Remove Markdown fences and extract the JSON object."""
+    content = content.strip()
 
-    response = response.strip()
+    if content.startswith("```"):
+        content = re.sub(r"^```(?:json)?\s*", "", content)
+        content = re.sub(r"\s*```$", "", content)
 
-    match = re.search(
-        r"```(?:json)?\s*(.*?)```",
-        response,
-        re.DOTALL | re.IGNORECASE,
-    )
+    start = content.find("{")
+    end = content.rfind("}")
 
-    if match:
-        response = match.group(1).strip()
+    if start == -1 or end == -1 or end < start:
+        raise ValueError("The LLM response does not contain a valid JSON object.")
 
-    start = response.find("{")
-    end = response.rfind("}")
-
-    if start == -1 or end == -1 or end <= start:
-        raise ValueError("The LLM response does not contain a JSON object.")
-
-    return response[start:end + 1]
+    return content[start : end + 1]
 
 
-def validate_verification_plan(data: dict[str, Any]) -> dict:
-    """Validate the structure and contents of a verification plan."""
+def _get_generic_analysis(state: dict[str, Any]) -> dict[str, Any]:
+    """Get generic analysis regardless of whether it is stored at state or result level."""
+    generic = state.get("generic_analysis")
 
+    if isinstance(generic, dict):
+        return generic
+
+    structural = state.get("structural_analysis")
+
+    if isinstance(structural, dict):
+        generic = structural.get("generic_analysis")
+        if isinstance(generic, dict):
+            return generic
+
+    return {}
+
+
+def _get_feature_extraction(state: dict[str, Any]) -> dict[str, Any]:
+    generic = _get_generic_analysis(state)
+    features = generic.get("feature_extraction", {})
+    return features if isinstance(features, dict) else {}
+
+
+def _names(items: Any) -> set[str]:
+    """Extract names from a list of strings or dictionaries."""
+    result: set[str] = set()
+
+    if not isinstance(items, list):
+        return result
+
+    for item in items:
+        if isinstance(item, str) and item.strip():
+            result.add(item.strip())
+        elif isinstance(item, dict):
+            name = item.get("name")
+            if isinstance(name, str) and name.strip():
+                result.add(name.strip())
+
+    return result
+
+
+def build_feature_index(feature_extraction: dict[str, Any]) -> dict[str, dict[str, set[str]]]:
+    """
+    Build a deterministic index of structural elements.
+
+    The index is used only to validate that planner evidence references
+    elements extracted from the RTL.
+    """
+    index: dict[str, dict[str, set[str]]] = {}
+
+    modules = feature_extraction.get("modules", [])
+
+    if not isinstance(modules, list):
+        return index
+
+    for module in modules:
+        if not isinstance(module, dict):
+            continue
+
+        module_name = module.get("name")
+        if not isinstance(module_name, str) or not module_name.strip():
+            continue
+
+        index[module_name] = {
+            "port": _names(module.get("ports")),
+            "signal": _names(module.get("signals")),
+            "process": _names(module.get("processes")),
+            "instance": _names(module.get("instances")),
+            "parameter": _names(module.get("parameters")),
+        }
+
+    return index
+
+
+def _validate_evidence(
+    evidence: Any,
+    feature_index: dict[str, dict[str, set[str]]],
+    scenario_id: str,
+) -> list[dict[str, str]]:
+    if not isinstance(evidence, list):
+        raise ValueError(f"{scenario_id}: evidence must be a list.")
+
+    normalized: list[dict[str, str]] = []
+
+    for item in evidence:
+        if not isinstance(item, dict):
+            raise ValueError(f"{scenario_id}: each evidence item must be an object.")
+
+        module = str(item.get("module", "")).strip()
+        element_type = str(item.get("element_type", "")).strip()
+        name = str(item.get("name", "")).strip()
+        description = str(item.get("description", "")).strip()
+
+        if element_type not in VALID_EVIDENCE_TYPES:
+            raise ValueError(
+                f"{scenario_id}: invalid evidence element_type '{element_type}'."
+            )
+
+        if not description:
+            raise ValueError(f"{scenario_id}: evidence description cannot be empty.")
+
+        if element_type == "design_evidence":
+            if not name:
+                raise ValueError(
+                    f"{scenario_id}: design_evidence must include a name."
+                )
+            normalized.append(
+                {
+                    "module": module,
+                    "element_type": element_type,
+                    "name": name,
+                    "description": description,
+                }
+            )
+            continue
+
+        if not module or module not in feature_index:
+            raise ValueError(
+                f"{scenario_id}: evidence references unknown module '{module}'."
+            )
+
+        if not name:
+            raise ValueError(f"{scenario_id}: evidence name cannot be empty.")
+
+        available_names = feature_index[module].get(element_type, set())
+
+        if name not in available_names:
+            raise ValueError(
+                f"{scenario_id}: '{name}' was not found as a {element_type} "
+                f"in module '{module}'."
+            )
+
+        normalized.append(
+            {
+                "module": module,
+                "element_type": element_type,
+                "name": name,
+                "description": description,
+            }
+        )
+
+    return normalized
+
+
+def validate_verification_plan(
+    data: dict[str, Any],
+    feature_extraction: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate plan structure and verify evidence references against the RTL IR."""
     if not isinstance(data, dict):
         raise ValueError("Verification plan must be a JSON object.")
 
-    required_fields = {
-        "design_type",
-        "summary",
-        "scenarios",
-        "limitations",
-    }
-
-    missing = required_fields - set(data.keys())
+    required_plan_fields = {"design_type", "summary", "scenarios", "limitations"}
+    missing = required_plan_fields - data.keys()
 
     if missing:
         raise ValueError(
-            f"Verification plan is missing fields: {sorted(missing)}"
+            f"Verification plan is missing fields: {', '.join(sorted(missing))}"
         )
 
-    if not isinstance(data["design_type"], str) or not data["design_type"].strip():
+    design_type = data.get("design_type")
+    summary = data.get("summary")
+    scenarios = data.get("scenarios")
+    limitations = data.get("limitations")
+
+    if not isinstance(design_type, str) or not design_type.strip():
         raise ValueError("design_type must be a non-empty string.")
 
-    if not isinstance(data["summary"], str) or not data["summary"].strip():
+    if not isinstance(summary, str) or not summary.strip():
         raise ValueError("summary must be a non-empty string.")
 
-    if not isinstance(data["scenarios"], list):
-        raise ValueError("scenarios must be a list.")
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError("scenarios must be a non-empty list.")
 
-    if not isinstance(data["limitations"], list):
+    if not isinstance(limitations, list):
         raise ValueError("limitations must be a list.")
 
-    validated_scenarios = []
-    scenario_ids = set()
+    for limitation in limitations:
+        if not isinstance(limitation, str) or not limitation.strip():
+            raise ValueError("Each limitation must be a non-empty string.")
 
-    for index, scenario in enumerate(data["scenarios"], start=1):
+    feature_extraction = feature_extraction or {}
+    feature_index = build_feature_index(feature_extraction)
 
+    normalized_scenarios = []
+    seen_ids: set[str] = set()
+
+    for position, scenario in enumerate(scenarios, start=1):
         if not isinstance(scenario, dict):
-            raise ValueError(f"Scenario {index} must be an object.")
+            raise ValueError(f"Scenario {position} must be an object.")
 
-        missing = REQUIRED_SCENARIO_FIELDS - set(scenario.keys())
-
-        if missing:
+        missing_fields = REQUIRED_SCENARIO_FIELDS - scenario.keys()
+        if missing_fields:
             raise ValueError(
-                f"Scenario {index} is missing fields: {sorted(missing)}"
+                f"Scenario {position} is missing fields: "
+                f"{', '.join(sorted(missing_fields))}"
             )
 
-        scenario_id = scenario["id"]
+        scenario_id = str(scenario.get("id", "")).strip()
+        if not scenario_id:
+            raise ValueError(f"Scenario {position} has an empty id.")
 
-        if not isinstance(scenario_id, str) or not scenario_id.strip():
-            raise ValueError(
-                f"Scenario {index} has an invalid ID."
-            )
+        if scenario_id in seen_ids:
+            raise ValueError(f"Duplicate scenario id: {scenario_id}")
 
-        if scenario_id in scenario_ids:
-            raise ValueError(
-                f"Duplicate scenario ID: {scenario_id}"
-            )
+        seen_ids.add(scenario_id)
 
-        scenario_ids.add(scenario_id)
-
-        for field in (
+        text_fields = (
             "name",
             "objective",
             "stimulus",
             "expected_result",
-        ):
-            if not isinstance(scenario[field], str) or not scenario[field].strip():
+        )
+
+        for field in text_fields:
+            value = scenario.get(field)
+            if not isinstance(value, str) or not value.strip():
                 raise ValueError(
-                    f"Scenario {scenario_id}: {field} must be a non-empty string."
+                    f"{scenario_id}: '{field}' must be a non-empty string."
                 )
 
-        checks = scenario["checks"]
-
-        if not isinstance(checks, list) or not checks:
-            raise ValueError(
-                f"Scenario {scenario_id} must contain at least one check."
-            )
-
-        if not all(
-            isinstance(check, str) and check.strip()
-            for check in checks
+        checks = scenario.get("checks")
+        if (
+            not isinstance(checks, list)
+            or not checks
+            or any(not isinstance(check, str) or not check.strip() for check in checks)
         ):
             raise ValueError(
-                f"Scenario {scenario_id} contains an invalid check."
+                f"{scenario_id}: checks must be a non-empty list of strings."
             )
 
-        priority = scenario["priority"]
-
-        if not isinstance(priority, str):
-            raise ValueError(
-                f"Scenario {scenario_id} has an invalid priority."
-            )
-
-        priority = priority.lower().strip()
-
+        priority = scenario.get("priority")
         if priority not in VALID_PRIORITIES:
             raise ValueError(
-                f"Scenario {scenario_id}: priority must be high, medium or low."
+                f"{scenario_id}: priority must be one of "
+                f"{', '.join(sorted(VALID_PRIORITIES))}."
             )
 
-        validated_scenarios.append({
-            "id": scenario_id,
-            "name": scenario["name"].strip(),
-            "objective": scenario["objective"].strip(),
-            "stimulus": scenario["stimulus"].strip(),
-            "expected_result": scenario["expected_result"].strip(),
-            "checks": [check.strip() for check in checks],
-            "priority": priority,
-        })
+        applicability = scenario.get("applicability", "uncertain")
+        if applicability not in VALID_APPLICABILITY:
+            raise ValueError(
+                f"{scenario_id}: applicability must be one of "
+                f"{', '.join(sorted(VALID_APPLICABILITY))}."
+            )
 
-    limitations = data["limitations"]
+        evidence = _validate_evidence(
+            scenario.get("evidence", []),
+            feature_index,
+            scenario_id,
+        )
 
-    if not all(
-        isinstance(item, str) and item.strip()
-        for item in limitations
-    ):
-        raise ValueError("Every limitation must be a non-empty string.")
+        if applicability == "applicable" and not evidence:
+            raise ValueError(
+                f"{scenario_id}: an applicable scenario must include "
+                "at least one structural evidence reference."
+            )
+
+        normalized_scenarios.append(
+            {
+                "id": scenario_id,
+                "name": scenario["name"].strip(),
+                "objective": scenario["objective"].strip(),
+                "stimulus": scenario["stimulus"].strip(),
+                "expected_result": scenario["expected_result"].strip(),
+                "checks": [check.strip() for check in checks],
+                "priority": priority,
+                "applicability": applicability,
+                "evidence": evidence,
+            }
+        )
 
     return {
-        "design_type": data["design_type"].strip(),
-        "summary": data["summary"].strip(),
-        "scenarios": validated_scenarios,
+        "design_type": design_type.strip(),
+        "summary": summary.strip(),
+        "scenarios": normalized_scenarios,
         "limitations": [item.strip() for item in limitations],
     }
 
 
-def parse_verification_plan(response: str) -> dict:
-    """Parse and validate the LLM response."""
-
+def parse_verification_plan(
+    response: str,
+    feature_extraction: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     cleaned = clean_json_response(response)
     data = json.loads(cleaned)
+    return validate_verification_plan(data, feature_extraction)
 
-    return validate_verification_plan(data)
+
+def _build_planner_feature_context(
+    feature_extraction: dict[str, Any],
+) -> dict[str, Any]:
+    """Return the structural information relevant to test planning."""
+    return {
+        "status": feature_extraction.get("status"),
+        "top_module": feature_extraction.get("top_module"),
+        "features": feature_extraction.get("features", {}),
+        "modules": feature_extraction.get("modules", []),
+        "evidence": feature_extraction.get("evidence", []),
+        "uncertainties": feature_extraction.get("uncertainties", []),
+        "limitations": feature_extraction.get("limitations", []),
+    }
 
 
-def plan_verification(state: RTLAgentState) -> dict:
-
-    print("[Verification Planner] Creating verification plan...")
-
+def plan_verification(state: RTLAgentState) -> dict[str, Any]:
     llm = get_llm()
 
     rtl_context = build_rtl_context(state)
     structural_context = build_structural_context(state)
 
+    feature_extraction = _get_feature_extraction(state)
+    planner_features = _build_planner_feature_context(feature_extraction)
+
     system_prompt = """
-You are a senior RTL verification planning engineer.
+You are a senior RTL verification engineer.
 
-Your task is to create a structured verification plan based on
-the complete RTL project and its structural analysis.
+Your task is to create a verification plan grounded in the supplied RTL,
+structural analysis, and extracted design features.
 
-You may receive multiple source files containing multiple
-interconnected modules.
+STRICT RULES:
+1. Do not invent ports, signals, registers, modules, clocks, resets,
+   protocols, operating modes, or functionality.
+2. Use the structural feature extraction as the source of truth for
+   structural names and hierarchy.
+3. Distinguish facts from assumptions. If functionality cannot be established,
+   mark the scenario applicability as "uncertain".
+4. Use "applicable" only when the supplied evidence supports that the
+   scenario is relevant to the design.
+5. Use "not_applicable" when the supplied design evidence shows that the
+   scenario does not apply.
+6. Every "applicable" scenario must contain at least one evidence reference.
+7. Evidence references must identify an existing module and an element
+   that appears in that module's extracted structure.
+8. Do not infer reset polarity or reset synchrony unless the supplied
+   evidence explicitly establishes it.
+9. Do not infer protocol semantics from signal names alone.
+10. A structural connection does not prove functional behavior.
+11. Prefer meaningful, testable scenarios over generic boilerplate.
+12. Keep scenario IDs stable and sequential, such as TC001, TC002, TC003.
+13. Do not claim exhaustive verification or coverage.
 
-IMPORTANT RULES:
+Allowed applicability values:
+- "applicable"
+- "not_applicable"
+- "uncertain"
 
-1. Inspect the actual RTL, not just module or signal names.
-2. Consider all source files and the configured top module.
-3. Understand the hierarchy and connections between instances.
-4. Use structural analysis as supporting evidence, not as
-   unquestionable ground truth.
-5. Identify actual functionality and applicable scenarios.
-6. Do not invent ports, resets, clocks or functionality.
-7. Determine reset polarity and timing from the RTL.
-8. Distinguish synchronous and asynchronous resets.
-9. Consider signal widths, boundaries and state transitions.
-10. Consider interactions between interconnected modules.
-11. Include meaningful corner cases where applicable.
-12. Do not include scenarios unsupported by the RTL.
-13. Every scenario must contain an explicit expected result.
-14. Every scenario must include explicit DUT output checks.
-15. Stimulus without an output check is insufficient.
-16. Prefer independent and meaningful checks.
-17. State uncertainties and limitations explicitly.
+Allowed evidence element_type values:
+- "port"
+- "signal"
+- "process"
+- "instance"
+- "parameter"
+- "design_evidence"
 
-HIERARCHICAL DESIGN REQUIREMENTS:
+For port, signal, process, instance, and parameter evidence:
+- module must exactly match an extracted module name.
+- name must exactly match an element in that module.
+For design_evidence:
+- module may be an empty string.
+- name must identify a supplied design-level evidence item.
 
-- Identify the actual top-level module.
-- Consider the complete hierarchy below the top module.
-- Consider how signals propagate between parent and child modules.
-- Identify externally observable outputs.
-- Consider integration scenarios where multiple modules interact.
-- Do not test an internal signal as if it were a top-level port.
-- Do not invent connections that are absent from the RTL.
-- Do not assume that every module needs an independent testbench.
-
-For each applicable scenario define:
-
-- A unique ID.
-- Scenario name.
-- Verification objective.
-- Stimulus sequence.
-- Expected result.
-- Explicit checks against DUT outputs.
-- Priority: high, medium or low.
-
-If the RTL does not provide enough information to define
-a reliable expected result, describe the limitation instead
-of inventing expected behavior.
-
-OUTPUT FORMAT:
-
-Return ONLY a valid JSON object with this structure:
+Return ONLY valid JSON with this schema:
 
 {
-  "design_type": "design classification",
-  "summary": "verification plan summary",
+  "design_type": "string",
+  "summary": "string",
   "scenarios": [
     {
       "id": "TC001",
-      "name": "scenario name",
-      "objective": "what must be verified",
-      "stimulus": "input stimulus sequence",
-      "expected_result": "expected DUT behavior",
-      "checks": [
-        "explicit output comparison"
-      ],
-      "priority": "high"
+      "name": "string",
+      "objective": "string",
+      "stimulus": "string",
+      "expected_result": "string",
+      "checks": ["string"],
+      "priority": "high | medium | low",
+      "applicability": "applicable | not_applicable | uncertain",
+      "evidence": [
+        {
+          "module": "exact module name or empty string for design_evidence",
+          "element_type": "port | signal | process | instance | parameter | design_evidence",
+          "name": "exact extracted element name",
+          "description": "why this element supports the scenario"
+        }
+      ]
     }
   ],
-  "limitations": [
-    "known limitation or uncertainty"
-  ]
+  "limitations": ["string"]
 }
 
-Do not return Markdown.
-Do not include text outside the JSON object.
-Do not invent behavior to produce more scenarios.
+Do not include Markdown fences or text outside the JSON.
 """
 
-
     human_prompt = f"""
-COMPLETE RTL PROJECT:
-
+RTL DESIGN CONTEXT:
 {rtl_context}
 
 STRUCTURAL ANALYSIS:
-
 {structural_context}
 
-ADDITIONAL RTL ANALYSIS:
+EXTRACTED STRUCTURAL FEATURES (authoritative names for evidence references):
+{json.dumps(planner_features, indent=2, default=str)}
 
+ADDITIONAL RTL ANALYSIS:
 {state.get("analysis", "")}
 
-Create a verification plan for this exact design.
-
-The verification plan must:
-
-1. Be based on the complete RTL project.
-2. Target the configured top-level module.
-3. Consider the actual hierarchy and module connections.
-4. Include integration scenarios when justified by the RTL.
-5. Include explicit expected results and output checks.
-6. Avoid unsupported assumptions.
-7. Document uncertainties and limitations.
-
-Do not assume that the design is a counter.
-Do not assume reset behavior without examining the source.
-Do not invent functionality based on module names.
-
-Generate the JSON verification plan now.
+Create a verification plan based only on the supplied information.
+If a behavior cannot be justified from the evidence, mark its applicability
+as uncertain and explain the limitation.
 """
 
-    response = llm.invoke([
-        SystemMessage(content=system_prompt),
-        HumanMessage(content=human_prompt),
-    ])
-
-    plan = parse_verification_plan(response.content)
-
-    print(
-        f"[Verification Planner] "
-        f"{len(plan['scenarios'])} scenarios generated."
+    response = llm.invoke(
+        [
+            SystemMessage(content=system_prompt),
+            HumanMessage(content=human_prompt),
+        ]
     )
+
+    plan = parse_verification_plan(
+        str(response.content),
+        feature_extraction=feature_extraction,
+    )
+
+    applicable = sum(
+        item["applicability"] == "applicable" for item in plan["scenarios"]
+    )
+    uncertain = sum(
+        item["applicability"] == "uncertain" for item in plan["scenarios"]
+    )
+    not_applicable = sum(
+        item["applicability"] == "not_applicable" for item in plan["scenarios"]
+    )
+
+    summary = (
+        f"{len(plan['scenarios'])} scenarios generated: "
+        f"{applicable} applicable, {uncertain} uncertain, "
+        f"{not_applicable} not applicable."
+    )
+
+    print(f"Verification Planner: {summary}")
 
     return {
         "verification_plan": plan,
         "verification_plan_status": "ready",
-        "verification_plan_summary": plan["summary"],
+        "verification_plan_summary": summary,
     }
